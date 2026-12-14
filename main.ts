@@ -1,7 +1,7 @@
-// GROWPOND entrypoint — builds the make.fun dossier from this repository.
-// Reads game/, screenshots/ and shots.json; writes one deterministic dossier
-// file into the output directory. Never deletes the output directory itself:
-// the grader mounts it, and removing a mount point fails (EBUSY).
+// BAITLADDER entrypoint — builds the make.fun dossier from this repository.
+// Writes one deterministic dossier file into the output directory.
+// The output directory itself is never deleted: the grader mounts it,
+// and removing a mount point fails (EBUSY).
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -17,4 +17,4 @@ const dossier = buildDossier(repoDir, {
 
 mkdirSync(outDir, { recursive: true });
 writeFileSync(join(outDir, 'dossier.bin'), dossier);
-console.log(`GROWPOND dossier written: ${dossier.length} bytes`);
+console.log(`BAITLADDER dossier written: ${dossier.length} bytes`);
