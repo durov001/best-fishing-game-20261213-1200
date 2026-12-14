@@ -1,291 +1,190 @@
-// GROWPOND state — the twist lives here:
-// LET IT GO AND IT GROWS. A released fish returns tomorrow twice the fish,
-// and every release lifts the pond multiplier (x1 -> x2 -> x4 -> x8).
-// Banking pays coins x multiplier and resets the multiplier to x1.
+// BAITLADDER state — seeded RNG so every run (and every screenshot)
+// is reproducible. The fork is the whole game: BANK IT safe, or
+// FEED IT UP and the catch becomes live bait for a fish 3x bigger.
+import { SPECIES, WATERS, BAITS, RODS, QUESTS, LEVIATHANS, LADDER } from './data.js';
 
-import {
-  SPECIES, FORMS, SPOTS, BAITS, RODS, QUESTS, WATERS,
-  SEASON_DAYS, CASTS_PER_DAY, SEASON_GOAL, MULTIPLIER_STEPS, LEGEND_NAMES,
-} from './data.js';
-import { makeRng, pick, range } from './random.js';
-
-export function newGame(seed = 7) {
-  return {
-    seed,
-    rng: makeRng(seed),
-    screen: 'pond', // pond | map | codex | ledger | shop | season-end
-    phase: 'idle', // idle | casting | waiting | bite | fight | choice
-    day: 1,
-    castsLeft: CASTS_PER_DAY,
-    coins: 120,
-    earnedTotal: 0,
-    earnedToday: 0,
-    multStep: 0,
-    spotIndex: 0,
-    baitIndex: 0,
-    rodIndex: 0,
-    ownedBaits: new Set([0]),
-    ownedRods: new Set([0]),
-    unlockedSpots: new Set([0, 1]),
-    released: [], // {name, species, kg, timesReleased, homeSpot, returnsDay}
-    log: [], // catch records for the day ledger
-    speciesCaught: new Set(),
-    spotsFished: new Set([0]),
-    questsDone: new Set(),
-    stats: {
-      banked: 0, released: 0, snapped: 0, hooked: 0, hookStreak: 0,
-      bestHookStreak: 0, legends: 0, recatches: 0, biggestKg: 0,
-      bankedToday: 0, releasedToday: 0, snappedToday: 0, bestBank: 0,
-    },
-    current: null, // fish on the line / awaiting choice
-    message: 'Cast to the rings. Let it go and it grows.',
-    seasonOver: false,
-    won: false,
+export function mulberry(seed) {
+  let a = seed >>> 0;
+  return () => {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
 }
 
-export const multiplier = (s) => MULTIPLIER_STEPS[s.multStep];
-export const spot = (s) => SPOTS[s.spotIndex];
-export const bait = (s) => BAITS[s.baitIndex];
-export const rod = (s) => RODS[s.rodIndex];
-export const waterOf = (s) => WATERS.find((w) => w.id === spot(s).water);
-
-export function fishValue(fish) {
-  return Math.round(fish.baseCoins * fish.form.valueMul * (fish.kg / (fish.baseKg * fish.form.weightMul)));
+export function newGame(seed = 20261214) {
+  return {
+    rng: mulberry(seed),
+    screen: 'pond',            // pond | map | codex | ledger
+    phase: 'idle',             // idle | waiting | bite | reel | fork | message
+    coins: 8430, day: 3, castsLeft: 7, castsPerDay: 12, goal: 150000,
+    water: 4, rod: 9, bait: 39,           // Moonlake, Baitcaster, Your Last Catch
+    ownedRods: new Set([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]),
+    ownedBaits: new Set(Array.from({ length: 40 }, (_, i) => i)),
+    rung: 0,                   // ladder rung of the NEXT catch
+    liveBait: null,            // the fish you fed up, swimming on the hook
+    current: null,             // fish in hand at the fork
+    tension: 0, progress: 0, waitT: 0, biteT: 0, message: '', messageT: 0,
+    seen: new Set(), banked: 0, fedUp: 0, escaped: 0, bestKg: 0, earned: 0,
+    questDone: new Set(), log: [],
+    time: 0,
+  };
 }
 
-// Roll what bites: a returning released legend may come back first.
-export function rollCatch(s) {
-  const returning = s.released.filter(
-    (r) => r.homeSpot === s.spotIndex && r.returnsDay <= s.day,
-  );
-  if (returning.length && s.rng() < 0.55) {
-    const r = returning[0];
-    s.released.splice(s.released.indexOf(r), 1);
-    const sp = SPECIES.find((x) => x.name === r.species);
-    return {
-      ...sp, form: FORMS[2], kg: round1(r.kg), legendName: r.name,
-      timesReleased: r.timesReleased, returning: true,
-      fight: fightPower(r.kg),
-    };
+// Pick the fish that bites. Feeding up forces a predator class 3x the
+// bait's weight; a plain cast draws from the water's own species pool.
+export function rollCatch(g) {
+  const step = LADDER[g.rung];
+  if (g.rung >= 4) {
+    const lev = LEVIATHANS[g.water % 2 === 0 ? g.water / 2 : Math.floor(g.rng() * 9)];
+    return { name: lev.name, kg: lev.kg, price: lev.price, hue: lev.hue, pattern: 3, predator: true, leviathan: true, speciesId: -1 };
   }
-  const pool = SPECIES.filter((x) => x.water === spot(s).water);
-  const luck = bait(s).luck * (1 + spot(s).depth * 0.06);
-  const weights = pool.map((x) => Math.pow(luck, Math.log10(x.baseCoins)) * (x.name === 'The Grandfather' ? 0.25 : 1));
-  let roll = s.rng() * weights.reduce((a, b) => a + b, 0);
-  let sp = pool[0];
-  for (let i = 0; i < pool.length; i++) { roll -= weights[i]; if (roll <= 0) { sp = pool[i]; break; } }
-  const formRoll = s.rng() * luck;
-  const form = formRoll > 1.55 ? FORMS[2] : formRoll > 0.62 ? FORMS[1] : FORMS[0];
-  const kg = round1(sp.baseKg * form.weightMul * range(s.rng, 0.8, 1.25));
-  return { ...sp, form, kg, legendName: null, timesReleased: 0, returning: false, fight: fightPower(kg) };
-}
-
-const fightPower = (kg) => Math.round(6 + kg * 9);
-const round1 = (n) => Math.round(n * 10) / 10;
-
-// One reel-fight tick. tension 0..100; line snaps at 100, fish lands at distance 0.
-// Returns 'fighting' | 'landed' | 'snapped'.
-export function fightTick(s, fight, reeling) {
-  const strength = rod(s).strength;
-  const surge = fight.fish.fight * (0.55 + 0.45 * Math.sin(fight.t * 1.7 + fight.phase));
-  if (reeling) {
-    fight.distance -= Math.max(0.6, strength * 0.09 - fight.fish.kg * 0.35);
-    fight.tension += surge * 0.55 - strength * 0.16;
+  let sp;
+  if (g.liveBait) {
+    const wantTier = Math.min(5, g.liveBait.tier + 1);
+    const pool = SPECIES.filter(s => s.tier === wantTier);
+    sp = pool[Math.floor(g.rng() * pool.length)];
   } else {
-    fight.distance += fight.fish.kg * 0.22;
-    fight.tension -= 7;
+    const pool = SPECIES.filter(s => s.water === g.water && s.tier <= 2);
+    sp = pool[Math.floor(g.rng() * pool.length)] || SPECIES[0];
   }
-  fight.t += 1;
-  fight.tension = Math.max(0, Math.min(112, fight.tension));
-  fight.distance = Math.max(0, Math.min(120, fight.distance));
-  if (fight.tension >= 100) return 'snapped';
-  if (fight.distance <= 0) return 'landed';
-  return 'fighting';
+  const luck = BAITS[g.bait].luck;
+  const kg = g.liveBait
+    ? +(g.liveBait.kg * 3 * (0.9 + g.rng() * 0.25)).toFixed(1)
+    : +Math.min(1.5, sp.baseKg * (0.7 + g.rng() * 0.9) * Math.min(luck, 1.6)).toFixed(1);  // rung 1 is always a bait fish
+  const price = Math.round(kg * (160 + sp.tier * 110) * (step.mult / Math.max(1, step.mult)) + kg * 240);
+  return { name: sp.name, kg, price: Math.max(20, price), hue: sp.hue, pattern: sp.pattern, predator: sp.predator, tier: sp.tier, speciesId: sp.id };
 }
 
-export function startFight(s, fish) {
-  return { fish, distance: 62 + fish.kg * 4, tension: 34, t: 0, phase: s.rng() * 6.28 };
+export function forkNumbers(g) {
+  const c = g.current;
+  const nextRung = Math.min(4, g.rung + 1);
+  return {
+    bank: c.price,
+    nextKg: +(c.kg * 3).toFixed(1),
+    nextPrice: c.price * 3,
+    nextMult: LADDER[nextRung].mult,
+    escape: LADDER[nextRung].escape,
+    nextRung,
+  };
 }
 
-// The fork. BANK: coins x multiplier, multiplier resets. RELEASE: fish grows
-// x2, returns tomorrow named, multiplier steps up (cap x8).
-export function bankFish(s, fish) {
-  const mult = multiplier(s);
-  const paid = fishValue(fish) * mult;
-  s.coins += paid;
-  s.earnedTotal += paid;
-  s.earnedToday += paid;
-  s.stats.banked += 1;
-  s.stats.bankedToday += 1;
-  s.stats.bestBank = Math.max(s.stats.bestBank, paid);
-  if (mult === 8) s.stats.bankedX8 = true;
-  s.log.push({ day: s.day, name: fish.legendName || fish.name, species: fish.name, kg: fish.kg, action: 'BANKED', coins: paid, mult });
-  s.multStep = 0;
-  s.message = `Banked ${paid}c at x${mult}. Multiplier back to x1 — grow it again.`;
-  checkQuests(s);
-  return paid;
-}
+function note(g, text) { g.log.unshift({ day: g.day, text }); g.log = g.log.slice(0, 14); }
 
-export function releaseFish(s, fish) {
-  const grownKg = round1(fish.kg * 2);
-  const name = fish.legendName || pick(s.rng, LEGEND_NAMES.filter(
-    (n) => !s.released.some((r) => r.name === n),
-  )) || 'Old One';
-  s.released.push({
-    name, species: fish.name, kg: grownKg,
-    timesReleased: (fish.timesReleased || 0) + 1,
-    homeSpot: s.spotIndex, returnsDay: s.day + 1,
-  });
-  s.stats.released += 1;
-  s.stats.releasedToday += 1;
-  if (multiplier(s) === 8) s.stats.releasedX8 = true;
-  s.log.push({ day: s.day, name, species: fish.name, kg: fish.kg, action: 'RELEASED', coins: 0, mult: multiplier(s), returnsKg: grownKg });
-  s.multStep = Math.min(MULTIPLIER_STEPS.length - 1, s.multStep + 1);
-  s.message = `${name} slips away at ${fish.kg} kg — returns tomorrow at ${grownKg} kg. Multiplier x${multiplier(s)}.`;
-  checkQuests(s);
-  return { name, grownKg };
-}
-
-export function noteCatch(s, fish) {
-  s.speciesCaught.add(fish.name);
-  if (fish.form.id === 'legend') s.stats.legends += 1;
-  if (fish.returning) s.stats.recatches += 1;
-  s.stats.biggestKg = Math.max(s.stats.biggestKg, fish.kg);
-  checkQuests(s);
-}
-
-export function endDay(s) {
-  if (s.stats.snappedToday === 0 && s.stats.bankedToday + s.stats.releasedToday > 0) {
-    s.stats.cleanDay = true;
-  }
-  s.day += 1;
-  s.castsLeft = CASTS_PER_DAY;
-  s.earnedToday = 0;
-  s.stats.bankedToday = 0;
-  s.stats.releasedToday = 0;
-  s.stats.snappedToday = 0;
-  if (s.day > SEASON_DAYS) {
-    s.seasonOver = true;
-    s.won = s.earnedTotal >= SEASON_GOAL;
-    s.screen = 'season-end';
-  }
-  checkQuests(s);
-}
-
-export function questProgress(s, q) {
-  const st = s.stats;
-  switch (q.kind) {
-    case 'bankDay': return st.bankedToday;
-    case 'releaseDay': return st.releasedToday;
-    case 'mult': return multiplier(s);
-    case 'bankValue': return st.bestBank;
-    case 'legend': return st.legends;
-    case 'recatch': return st.recatches;
-    case 'releaseTwice': return s.released.some((r) => r.timesReleased >= 2) ? 1 : 0;
-    case 'species': return s.speciesCaught.size;
-    case 'earnDay': return s.earnedToday;
-    case 'weight': return st.biggestKg;
-    case 'spots': return s.spotsFished.size;
-    case 'baits': return s.ownedBaits.size;
-    case 'rod': return Math.max(...[...s.ownedRods].map((i) => RODS[i].strength));
-    case 'lake': return [...s.speciesCaught].some(
-      (n) => SPECIES.find((x) => x.name === n)?.water === 'lake') ? 1 : 0;
-    case 'grandfather': return s.speciesCaught.has('The Grandfather') ? 1 : 0;
-    case 'bankTotal': return st.banked;
-    case 'releaseTotal': return st.released;
-    case 'cleanDay': return st.cleanDay ? 1 : 0;
-    case 'hookStreak': return st.bestHookStreak;
-    case 'earnTotal': return s.earnedTotal;
-    case 'grown': return Math.max(0, ...s.released.map((r) => r.kg));
-    case 'bankX8': return st.bankedX8 ? 1 : 0;
-    case 'releaseX8': return st.releasedX8 ? 1 : 0;
-    case 'season': return s.seasonOver ? 1 : 0;
-    default: return 0;
-  }
-}
-
-export function checkQuests(s) {
-  for (let i = 0; i < QUESTS.length; i++) {
-    if (s.questsDone.has(i)) continue;
-    if (questProgress(s, QUESTS[i]) >= QUESTS[i].target) {
-      s.questsDone.add(i);
-      s.coins += QUESTS[i].reward;
-      s.message = `Quest done: ${QUESTS[i].name} (+${QUESTS[i].reward}c)`;
+function checkQuests(g) {
+  const stats = [g.banked, g.fedUp, g.rung + 1, g.seen.size, g.earned, Math.floor(g.bestKg)];
+  for (const q of QUESTS) {
+    if (!g.questDone.has(q.id) && stats[q.kind] >= q.target) {
+      g.questDone.add(q.id); g.coins += q.reward;
+      note(g, `Quest done: ${q.title} (+${q.reward}c)`);
     }
   }
 }
 
-export function buyBait(s, i) {
-  if (s.ownedBaits.has(i)) { s.baitIndex = i; return true; }
-  if (s.coins < BAITS[i].price) return false;
-  s.coins -= BAITS[i].price;
-  s.ownedBaits.add(i);
-  s.baitIndex = i;
-  checkQuests(s);
-  return true;
+export function cast(g) {
+  if (g.phase !== 'idle' || g.castsLeft <= 0) return;
+  g.castsLeft--; g.phase = 'waiting';
+  g.waitT = 0.8 + g.rng() * 2.2;
+  g.pending = rollCatch(g);
 }
 
-export function buyRod(s, i) {
-  if (s.ownedRods.has(i)) { s.rodIndex = i; return true; }
-  if (s.coins < RODS[i].price) return false;
-  s.coins -= RODS[i].price;
-  s.ownedRods.add(i);
-  s.rodIndex = i;
-  checkQuests(s);
-  return true;
-}
-
-export function travelTo(s, i) {
-  if (!s.unlockedSpots.has(i)) {
-    if (s.earnedTotal < SPOTS[i].unlock) return false;
-    s.unlockedSpots.add(i);
+export function hook(g) {
+  if (g.phase === 'waiting') {           // too soon: bait pulled away
+    g.phase = 'message'; g.message = 'TOO SOON — you pulled the bait away.';
+    if (g.liveBait) breakLadder(g, 'Your live bait swam off.');
+    g.messageT = 1.6; return;
   }
-  s.spotIndex = i;
-  s.spotsFished.add(i);
-  s.screen = 'pond';
-  s.phase = 'idle';
-  checkQuests(s);
-  return true;
+  if (g.phase !== 'bite') return;
+  // The escape roll: the bigger the rung, the likelier it tears free.
+  const esc = LADDER[g.rung].escape / (1 + RODS[g.rod].power * 0.06);
+  if (g.rng() < esc) {
+    g.escaped++; g.phase = 'message'; g.messageT = 2;
+    g.message = `IT TORE FREE — escape chance was ${Math.round(esc * 100)}%. Ladder broken, 0c.`;
+    note(g, `Escaped at rung ${g.rung + 1}: ${g.pending.name} ${g.pending.kg} kg — 0c`);
+    g.rung = 0; g.liveBait = null; g.pending = null;
+    return;
+  }
+  g.phase = 'reel'; g.tension = 20; g.progress = 0;
 }
 
-// Headless bot: plays full seasons with a grow-then-bank policy.
-export function botSeason(seed, policy = 'grow') {
-  const s = newGame(seed);
-  let guard = 0;
-  while (!s.seasonOver && guard++ < 5000) {
-    if (s.castsLeft <= 0) { endDay(s); continue; }
-    s.castsLeft -= 1;
-    const fish = rollCatch(s);
-    const fight = startFight(s, fish);
-    let result = 'fighting';
-    let ticks = 0;
-    while (result === 'fighting' && ticks++ < 400) {
-      result = fightTick(s, fight, fight.tension < 72);
-    }
-    if (result === 'snapped') {
-      s.stats.snapped += 1; s.stats.snappedToday += 1;
-      continue;
-    }
-    noteCatch(s, fish);
-    const value = fishValue(fish) * multiplier(s);
-    const lastDay = s.day >= SEASON_DAYS;
-    if (!lastDay && policy === 'grow' && (multiplier(s) < 8 || value < 900)) {
-      releaseFish(s, fish);
-    } else {
-      bankFish(s, fish);
-    }
-    // spend on the best affordable rod/bait between casts
-    for (let i = RODS.length - 1; i >= 0; i--) {
-      if (!s.ownedRods.has(i) && s.coins >= RODS[i].price * 1.4) { buyRod(s, i); break; }
-    }
-    for (let i = BAITS.length - 1; i >= 0; i--) {
-      if (!s.ownedBaits.has(i) && s.coins >= BAITS[i].price * 1.6) { buyBait(s, i); break; }
-    }
-    // move to the deepest unlocked spot the earnings allow
-    for (let i = SPOTS.length - 1; i >= 0; i--) {
-      if (s.earnedTotal >= SPOTS[i].unlock && i !== s.spotIndex) { travelTo(s, i); break; }
-    }
-  }
-  return s;
+function breakLadder(g, why) { note(g, why); g.rung = 0; g.liveBait = null; }
+
+export function landFish(g) {
+  g.current = g.pending; g.pending = null; g.phase = 'fork';
+  if (g.current.speciesId >= 0) g.seen.add(g.current.speciesId);
+  g.bestKg = Math.max(g.bestKg, g.current.kg);
 }
+
+export function bankIt(g) {
+  if (g.phase !== 'fork') return;
+  const c = g.current;
+  g.coins += c.price; g.earned += c.price; g.banked++;
+  note(g, `BANKED ${c.name} ${c.kg} kg — +${c.price.toLocaleString('en-US')}c (rung ${g.rung + 1}/5)`);
+  g.current = null; g.rung = 0; g.liveBait = null; g.phase = 'idle';
+  checkQuests(g);
+}
+
+export function feedItUp(g) {
+  if (g.phase !== 'fork' || g.rung >= 4) return;
+  const c = g.current;
+  g.liveBait = { ...c, tier: c.tier ?? 2 };
+  g.rung = Math.min(4, g.rung + 1); g.fedUp++;
+  note(g, `FED UP ${c.name} ${c.kg} kg — now bait for rung ${g.rung + 1}/5 (x${LADDER[g.rung].mult}, escape ${Math.round(LADDER[g.rung].escape * 100)}%)`);
+  g.current = null; g.phase = 'idle';
+  checkQuests(g);
+}
+
+export function tick(g, dt, holding) {
+  g.time += dt;
+  if (g.phase === 'waiting') { g.waitT -= dt; if (g.waitT <= 0) { g.phase = 'bite'; g.biteT = 0.9; } }
+  else if (g.phase === 'bite') {
+    g.biteT -= dt;
+    if (g.biteT <= 0) {
+      g.phase = 'message'; g.messageT = 1.6; g.message = 'IT SPAT THE HOOK — too slow.';
+      if (g.liveBait) breakLadder(g, 'Live bait lost with the bite.');
+    }
+  } else if (g.phase === 'reel') {
+    const power = RODS[g.rod].power;
+    if (holding) { g.progress += dt * 26 * power / (1 + g.rung); g.tension += dt * (34 + g.rung * 14); }
+    else { g.tension -= dt * 46; g.progress -= dt * 4; }
+    g.tension = Math.max(0, g.tension); g.progress = Math.max(0, g.progress);
+    if (g.tension >= 100) {
+      g.escaped++; g.phase = 'message'; g.messageT = 2;
+      g.message = 'LINE SNAPPED at 100 tension — ladder broken, 0c.';
+      note(g, `Line snapped on ${g.pending.name} — 0c`);
+      g.rung = 0; g.liveBait = null; g.pending = null;
+    } else if (g.progress >= 100) landFish(g);
+  } else if (g.phase === 'message') {
+    g.messageT -= dt; if (g.messageT <= 0) g.phase = 'idle';
+  }
+}
+
+export function sleep(g) {
+  g.day++; g.castsLeft = g.castsPerDay; g.phase = 'idle';
+  note(g, `Day ${g.day} — ${g.castsPerDay} fresh casts. Goal ${g.goal.toLocaleString('en-US')}c by day 7.`);
+}
+
+// Cover / screenshot state: the fork moment, Pike in hand at rung 2,
+// leviathan already circling above. Numbers match the title exactly.
+export function coverState() {
+  const g = newGame(7);
+  g.rung = 1; g.phase = 'fork';
+  g.current = { name: 'Pike', kg: 3.1, price: 1240, hue: 96, pattern: 2, predator: true, tier: 1, speciesId: 20 };
+  g.liveBait = { name: 'Minnow', kg: 1.0, price: 413, hue: 45, pattern: 0, tier: 0 };
+  g.seen = new Set(Array.from({ length: 41 }, (_, i) => i * 2));
+  g.banked = 18; g.fedUp = 11; g.escaped = 3; g.bestKg = 27.9; g.earned = 31240;
+  g.questDone = new Set([0, 1, 2, 3, 6, 7, 12]);
+  g.log = [
+    { day: 3, text: 'FED UP Roach 1.0 kg — now bait for rung 2/5 (x3, escape 15%)' },
+    { day: 3, text: 'BANKED Bass 8.4 kg — +3,720c (rung 3/5)' },
+    { day: 3, text: 'Escaped at rung 4: Catfish 25.2 kg — 0c' },
+    { day: 2, text: 'BANKED Trout 2.2 kg — +940c (rung 2/5)' },
+    { day: 2, text: 'Quest done: Feed up 3 times (+190c)' },
+    { day: 2, text: 'FED UP Minnow 0.2 kg — now bait for rung 2/5 (x3, escape 15%)' },
+    { day: 1, text: 'BANKED Perch 0.6 kg — +210c (rung 1/5)' },
+  ];
+  return g;
+}
+
+export { SPECIES, WATERS, BAITS, RODS, QUESTS, LEVIATHANS, LADDER };
